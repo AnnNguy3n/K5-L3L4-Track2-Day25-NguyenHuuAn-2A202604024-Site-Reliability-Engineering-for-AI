@@ -86,13 +86,36 @@ Em bỏ retry 429 trên cùng model vì lượt thử này có `good_rate` cao h
 
 ## Phần C: Công bằng giữa tenant và load shedding
 
-**C1.** Cách chọn `tenant_rate_per_s`, `tenant_burst`: _(điền)_
+**C1.** Trong log baseline, 137 request thành công có `total_ms` trung bình 445,9 ms và TTFT trung bình 139,0 ms. Provider giữ slot đến hết lượt sinh token. Em dùng `total_ms` để ước lượng thời gian giữ slot, với giả định thời gian xếp hàng ở baseline nhỏ. Số đo ở gateway có cả overhead. Với 6 slot của `main-large`, em ước lượng công suất khoảng `6 / 0,4459 ≈ 13,46 req/s`. [Log baseline](../results/baseline.requests.jsonl), [cấu hình slot](../vlab/provider.py#L30)
 
-**C2.** Khi chạy starter, `shop` có good rate 11,11% và p95 TTFT 9.978,0 ms. Với `noisy`, hai số này lần lượt là 4,59% và 9.910,3 ms. `shop` còn có 5 request trả 504. Hai tenant dùng chung hàng đợi của provider, nên khi `noisy` gửi dồn dập, request của `shop` cũng phải đợi slot. [results/before/fairness.json](../results/before/fairness.json)
+Em thử `tenant_rate_per_s = 6` trước. Ở lượt fairness chỉ dùng bucket, `shop` đạt `good_rate` 100%. Khi chạy chaos ở mức này, mỗi kịch bản `errors` và `outage` có 9 request bị `429 tenant_rate_limit`, kéo tỉ lệ thành công xuống 86,96%. Em tăng rate lên 10 req/s để có dư địa cho tải đặt ở 8 req/s của chaos. So với công suất ước lượng, 10 req/s bằng khoảng 74%. Bucket chỉ giới hạn tốc độ nạp của từng tenant. Các tenant vẫn dùng chung slot, nên em dựa vào lượt fairness để kiểm tra `shop` được phục vụ ra sao. [Fairness ở rate 6](../results/c-bucket-only/fairness.json), [chaos ở rate 6](../results/c-r6-chaos-regression/chaos.json), [tải chaos](../lab.py#L202)
 
-So sánh với lượt giới hạn tenant và trả 503 sớm _(điền)_.
+Em đặt `tenant_burst = 10`, bằng lượng token nạp trong một giây, để bucket chịu được các cụm request đến gần nhau. Bucket bắt đầu đầy, nạp theo đồng hồ monotonic và dùng một khóa cho cả bước nạp, kiểm tra và trừ token. Trong lượt chỉ dùng bucket ở rate 10, `noisy` qua bucket 109 lần trong cửa sổ tải 10 giây, gần mức 110 lượt tính từ burst ban đầu và lượng nạp. Em kiểm thử hết burst, nạp lại, trần burst và nhiều luồng xin token cùng lúc. [Bucket trong policy](policy.py#L152), [fairness ở rate 10](../results/c-bucket-only-r10/fairness.json)
 
-**C3.** Token bucket khi có nhiều replica và bản production: _(điền)_
+Với `max_inflight = 12`, em lấy hai lần số slot của model chính làm ngưỡng thử để còn chỗ cho vài request chờ. Khi p95 TTFT gần đây vượt 800 ms, policy hạ ngưỡng xuống 6. Dưới ngưỡng đó, request đã qua bucket vẫn có thể vào để các lượt thành công cập nhật p95. Khi chưa có p95, policy dùng ngưỡng 12. Gateway đọc `inflight` rồi tăng biến đếm ở hai đoạn khóa riêng, nên nhiều luồng có thể cùng qua kiểm tra và làm số request đang xử lý vượt ngưỡng. Em kiểm lại các trường hợp sát ngưỡng và việc nhận tải trở lại khi p95 hạ xuống. [Policy shedding](policy.py#L182), [kiểm tra admission](../vlab/gateway.py#L128)
+
+**C2.** Em chạy fairness trong 10 giây với mức tải đặt cho `noisy` là 30 req/s và cho `shop` là 5 req/s. [Kịch bản fairness](../lab.py#L221)
+
+| Lượt | `shop` good rate | `shop` p95 TTFT | Lỗi của `shop` | `noisy` good rate | `noisy` p95 TTFT | Lỗi của `noisy` | Nguồn |
+|---|---:|---:|---|---:|---:|---|---|
+| Starter | 11,11% | 9.978,0 ms | 5 × 504 | 4,59% | 9.910,3 ms | 28 × 429 provider, 48 × 504 | [results/before/fairness.json](../results/before/fairness.json) |
+| Sau R2, trước phần C | 11,11% | 15.013,1 ms | 0 | 4,92% | 14.532,6 ms | 6 × 429 provider, 22 × 429 `breaker_open` | [results/c-before/fairness.json](../results/c-before/fairness.json) |
+| Chỉ bucket, 6 req/s | 100% | 338,3 ms | 0 | 21,31% | 379,6 ms | 240 × 429 bucket | [results/c-bucket-only/fairness.json](../results/c-bucket-only/fairness.json) |
+| Bucket 6 + shedding | 100% | 333,9 ms | 0 | 21,31% | 390,0 ms | 240 × 429 bucket, 0 shed | [results/c-shed/fairness.json](../results/c-shed/fairness.json) |
+| Chỉ bucket, 10 req/s | 94,44% | 806,7 ms | 0 | 33,77% | 858,3 ms | 196 × 429 bucket | [results/c-bucket-only-r10/fairness.json](../results/c-bucket-only-r10/fairness.json) |
+| Bucket 10 + shedding (bản cuối) | 97,22% | 391,5 ms | 1 × 503 shed | 34,10% | 438,9 ms | 196 × 429 bucket, 5 × 503 shed | [results/fairness.json](../results/fairness.json) |
+
+Trước phần C, cả 36 request của `shop` đều thành công sau khi đã có retry và fallback. Trong số đó, 32 request có TTFT trên 800 ms. Hai tenant cùng dùng slot của model chính, nên tải dồn từ `noisy` làm `shop` phải chờ. [Log trước phần C](../results/c-before/fairness.requests.jsonl), [hàng đợi slot ở provider](../vlab/provider.py#L164)
+
+Ở rate 10, cả hai lượt đều ghi 196 phản hồi `429 tenant_rate_limit` cho `noisy` và không có mã này ở `shop`. Khi chỉ dùng bucket, 2 request thành công của `shop` và 6 của `noisy` vượt 800 ms. Khi bật shedding, gateway trả sớm `503 shed` cho 1 request của `shop` và 5 của `noisy` trước khi gọi provider. Như vậy có ít request tranh slot hơn. Trong lượt đó, mọi phản hồi 200 đều có TTFT trong ngưỡng. p95 của `shop` giảm từ 806,7 xuống 391,5 ms, và 35/36 request của `shop` đạt cả hai điều kiện của `good_rate`, tương đương 97,22%. [Log chỉ dùng bucket](../results/c-bucket-only-r10/fairness.requests.jsonl), [log có shedding](../results/fairness.requests.jsonl)
+
+Gateway trả `429 tenant_rate_limit` khi bucket của tenant hết token. Với `503 shed`, gateway nhìn tải chung, nên cả request đã qua bucket của `shop` cũng có thể bị từ chối. Em dùng bucket để giảm tải từ từng tenant và dùng shedding để bớt đưa request vào hàng đợi khi gateway đã bận. [Thứ tự kiểm tra ở gateway](../vlab/gateway.py#L125)
+
+Em chạy lại chaos với policy cuối. `errors` và `outage` đều thành công 100%, với amplification lần lượt là 1,29 và 1,203. Cả hai vẫn đạt ngưỡng R2. [Kết quả hồi quy R2](../results/c-chaos-check/chaos.json)
+
+**C3.** Khi chạy 3 replica, mỗi replica có bucket riêng cho cùng một tenant. Nếu lưu lượng trải đều qua cả ba, tenant có thể dùng tới 30 req/s và gửi dồn 30 request, gấp ba cấu hình hiện tại. Em sẽ dùng một bucket Redis chung theo tenant. Một script Lua đọc, nạp theo thời gian, kiểm tra, trừ token rồi ghi lại trong cùng thao tác nguyên tử. Như vậy, khi bucket còn một token, hai replica gọi cùng lúc chỉ có một replica lấy được token đó. [Bucket tại từng gateway](../vlab/gateway.py#L64), [rate và burst hiện tại](policy.py#L20)
+
+Em sẽ tính quota theo token đầu vào và đầu ra vì lượng tài nguyên mỗi request dùng có thể khác nhau. Provider trong lab đã tính hạn mức theo input token. Output dài giữ slot lâu hơn, như trong baseline, với 32 token đầu ra và khoảng 307 ms trung bình từ token đầu đến token cuối. Ở production, em sẽ trừ input token khi nhận request, giữ trước quota output theo `max_tokens` và hoàn phần chưa dùng khi lượt sinh kết thúc. [Quota input của provider](../vlab/provider.py#L157), [log baseline](../results/baseline.requests.jsonl)
 
 ## Phần D: Capacity, đầu gối, Little's law
 
@@ -118,4 +141,4 @@ Goodput và đầu gối sau khi chỉnh policy _(điền)_.
 
 ## Ghi chú dùng AI
 
-Em dùng AI để lập kế hoạch đo và hỗ trợ viết báo cáo. Ở phần A, AI hỗ trợ em viết đoạn tính p95 TTFT. Ở phần B, AI hỗ trợ em sửa hai lỗi của breaker ở half-open.
+Em dùng AI để lập kế hoạch đo và hỗ trợ viết báo cáo. Ở phần A, AI hỗ trợ em viết đoạn tính p95 TTFT. Ở phần B, AI hỗ trợ em sửa hai lỗi của breaker ở half-open. Ở phần C, AI hỗ trợ em cài token bucket và shedding.

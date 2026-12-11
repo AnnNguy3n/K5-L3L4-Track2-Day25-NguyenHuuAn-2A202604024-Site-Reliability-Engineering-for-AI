@@ -22,9 +22,10 @@ CONFIG = {
     "fallback_model": "fallback-small",  # degrade instead of failing
     "max_attempts": 2,               # total tries per model: 1 call + 1 retry
     "request_timeout_s": 10.0,       # per provider call
-    "max_inflight": 1000,            # gateway concurrency cap (C)
-    "tenant_rate_per_s": 1000.0,     # token-bucket refill per tenant, requests/s (C)
-    "tenant_burst": 1000,            # token-bucket capacity per tenant (C)
+    "max_inflight": 12,              # 6 slots busy + ~6 queued ≈ 0.45 s wait: stays under 800 ms TTFT (C)
+    "tenant_rate_per_s": 10.0,       # per tenant: covers a normal 8 req/s tenant + Poisson headroom,
+                                     # caps one tenant at ~2/3 of capacity 6/W ≈ 13.5 req/s (C)
+    "tenant_burst": 10,              # one second of refill: absorbs arrival clumps (C)
     "breaker_failure_threshold": 5,  # consecutive failures that open the breaker (B)
     "breaker_reset_s": 2.0,          # how long the breaker stays open (B)
 }
@@ -149,28 +150,56 @@ class CircuitBreaker:
 # C1 · Per-tenant token bucket
 # --------------------------------------------------------------------------
 class TokenBucket:
-    """Requests-per-second limit for one tenant. The starter allows everything.
-    TODO: refill `rate_per_s` tokens per second up to `burst`; take one per
-    request; must be thread-safe (the gateway is multi-threaded)."""
+    """Requests-per-second limit for one tenant (the gateway keeps one per tenant).
+
+    Starts full, refills `rate_per_s` tokens per second of monotonic time up to
+    `burst`, and takes one token per admitted request. Refill, check and take
+    happen under one lock, so concurrent handler threads cannot both spend the
+    last token.
+    """
 
     def __init__(self, rate_per_s: float, burst: int):
-        self.rate_per_s = rate_per_s
-        self.burst = burst
+        self.rate_per_s = float(rate_per_s)
+        self.burst = float(burst)
+        self.tokens = self.burst
+        self.ts = time.monotonic()
         self.lock = threading.Lock()
 
     def allow(self) -> bool:
-        return True
+        with self.lock:
+            t = time.monotonic()
+            self.tokens = min(self.burst, self.tokens + (t - self.ts) * self.rate_per_s)
+            self.ts = t
+            if self.tokens >= 1.0:
+                self.tokens -= 1.0
+                return True
+            return False
 
 
 # --------------------------------------------------------------------------
 # C2 · Admission control / load shedding
 # --------------------------------------------------------------------------
+SHED_P95_MS = 800.0      # TTFT SLO target: above it the queue is already too long
+SHED_FLOOR_INFLIGHT = 6  # main-large decode slots: always admit while a slot is free
+
+
 def should_shed(inflight: int, recent_p95_ttft_ms: float | None) -> bool:
     """Called before a request is admitted. Return True to answer 503 now
     (fast failure) instead of queueing a request that will miss the SLO anyway.
     `inflight` = requests currently inside the gateway; `recent_p95_ttft_ms` =
     p95 TTFT of the last ~50 completed requests (None until enough data).
-    TODO: shed on CONFIG["max_inflight"] and/or on latency."""
+
+    Hard cap: shed once `max_inflight` requests are already inside, because a
+    request queued behind them waits longer than the TTFT budget.
+    Latency guard: while recent p95 is over the SLO, tighten the cap to the slot
+    count so the queue drains. The floor never drops to zero: requests below it
+    are always admitted, finish quickly and refresh the p95 window, so the
+    gateway recovers once load falls (recent p95 only updates on completions).
+    """
+    if inflight >= int(CONFIG["max_inflight"]):
+        return True
+    if recent_p95_ttft_ms is not None and recent_p95_ttft_ms > SHED_P95_MS:
+        return inflight >= SHED_FLOOR_INFLIGHT
     return False
 
 
