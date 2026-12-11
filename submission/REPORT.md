@@ -44,18 +44,45 @@ Nếu tải đều ở mức 300 request/phút, tổng tải trong 30 ngày là 
 
 ## Phần B: Resilience dưới chaos
 
-**B1.** Bảng trước và sau khi chỉnh từng hook. Mỗi ô ghi tỉ lệ thành công, p95 TTFT và số lượt gọi provider trên mỗi request.
+**B1.** Sau mỗi thay đổi, em chạy `lab.py chaos` và lưu kết quả vào một thư mục riêng bằng `--out`. Em giữ seed 25 và SLO 800 ms, 99%. Bước 1 và 2 vẫn dùng breaker starter. Bản breaker đầu tiên có tác dụng từ bước 3 đến bước 6. Bước 7 dùng bản đã sửa. Mỗi ô ghi tỉ lệ thành công, p95 TTFT và amplification, tức số lượt gọi provider trên mỗi request.
 
-| Thay đổi | `errors` | `outage` | `ratelimit` |
-|---|---|---|---|
-| Starter | 76,81% / 157,3 ms / 1,0 | 0% / không có mẫu / 1,0 | 85,19% / 279,5 ms / 1,0 |
-| _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ |
+| Bước | `errors` (20% 503) | `outage` (`main-large` sập) | `ratelimit` (ITPM 15k) | Nguồn |
+|---|---|---|---|---|
+| Starter | 76,81% / 157,3 ms / 1,0 | 0% / không có mẫu / 1,0 | 85,19% / 279,5 ms / 1,0 | [results/before/chaos.json](../results/before/chaos.json) |
+| 1. `is_retryable`: 408, 429, 5xx | 76,81% / 155,6 ms / 1,0 | 0% / không có mẫu / 1,0 | 85,19% / 280,2 ms / 1,0 | [results/b-step1-retryable/chaos.json](../results/b-step1-retryable/chaos.json) |
+| 2. `backoff_delay`: full jitter, base 50 ms, trần 250 ms | 76,81% / 156,5 ms / 1,0 | 0% / không có mẫu / 1,0 | 85,19% / 279,4 ms / 1,0 | [results/b-step2-backoff/chaos.json](../results/b-step2-backoff/chaos.json) |
+| 3. `CircuitBreaker` (bản đầu): 5 lỗi liên tiếp, `reset_s` 2 s | 76,81% / 156,5 ms / 1,0 | 0% / không có mẫu / 0,13 | 85,19% / 276,0 ms / 1,0 | [results/b-step3-breaker/chaos.json](../results/b-step3-breaker/chaos.json) |
+| 4. `max_attempts` = 2 | 94,20% / 210,2 ms / 1,232 | 0% / không có mẫu / 0,203 | 88,89% / 1.099,0 ms / 1,173 | [results/b-step4-attempts/chaos.json](../results/b-step4-attempts/chaos.json) |
+| 5. `fallback_model` = `fallback-small` | 100% / 177,7 ms / 1,29 | 100% / 100,1 ms / 1,203 | 90,12% / 1.156,7 ms / 1,407 | [results/b-step5-fallback/chaos.json](../results/b-step5-fallback/chaos.json) |
+| 6. Bỏ 429 khỏi danh sách retry | 100% / 177,4 ms / 1,29 | 100% / 98,7 ms / 1,203 | 85,19% / 229,5 ms / 1,074 | [results/b-step6-no-retry-429/chaos.json](../results/b-step6-no-retry-429/chaos.json) |
+| 7. Sửa xử lý probe khi half-open (bản cuối) | 100% / 168,4 ms / 1,29 | 100% / 106,1 ms / 1,203 | 85,19% / 221,6 ms / 1,074 | [results/chaos.json](../results/chaos.json) |
 
-Ở lượt `outage`, cả 69 request đều trả 503 nên em không có mẫu TTFT để tính p95. Ở lượt `ratelimit`, 12 trong 81 request trả 429. [results/before/chaos.json](../results/before/chaos.json)
+Ở bước 1 và 2, `max_attempts` vẫn là 1. Sau một lượt gọi lỗi, gateway vẫn gọi `is_retryable()`, nhưng vòng lặp đã hết lượt nên không có retry hay backoff. Khi thêm breaker ở bước 3, số lượt gọi provider trong `outage` giảm từ 69 xuống 9 trên cùng 69 request. Breaker mở sau 5 lỗi liên tiếp và cho một request thăm dò sau 2 giây. Lượt này chưa có fallback nên các request vẫn lỗi. [Bước 2](../results/b-step2-backoff/chaos.json), [bước 3](../results/b-step3-breaker/chaos.json)
 
-**B2.** Status được retry và lý do: _(điền)_
+Ở bước 4, em cho phép một lần retry mỗi model. Trong `errors`, số request lỗi giảm từ 16 ở starter xuống 4, còn amplification tăng từ 1,0 lên 1,232. Sau khi bật `fallback-small` ở bước 5, cả 69 request trong `outage` đều thành công. Có 62 request đi thẳng sang fallback, mỗi request gọi provider một lần. Bảy request còn lại gọi `main-large` hai lần rồi sang fallback, đưa tổng số lượt gọi lên 83. [Starter](../results/before/chaos.json), [bước 4](../results/b-step4-attempts/chaos.json), [log `outage` ở bước 5](../results/b-step5-fallback/chaos-outage.requests.jsonl)
 
-**B3.** Đánh đổi `retry-after` với TTFT ở `ratelimit`: _(điền)_
+Em bỏ retry 429 ở bước 6 sau khi so hai lượt `ratelimit` trong B3. Ở bước 7, em sửa hai lỗi khi breaker ở trạng thái half-open. Bản đầu có thể đóng breaker khi nhận kết quả thành công đến muộn từ một request cũ. Nó cũng có thể cấp probe thứ hai khi probe đầu chờ quá `request_timeout_s` và vẫn chưa báo kết quả. Bản sửa nhớ luồng được cấp probe. Chỉ kết quả từ luồng này mới quyết định đóng hay mở lại breaker khi probe đang chạy. Em kiểm lại hai ca lỗi và thử cho nhiều luồng gọi `allow()` cùng lúc sau `reset_s`. [Bước 6](../results/b-step6-no-retry-429/chaos.json), [mã breaker](policy.py#L112)
+
+Em giữ ngưỡng 5 lỗi liên tiếp, thời gian chờ 2 giây và tối đa 2 lượt gọi mỗi model. Ở lượt cuối, `errors` thành công cả 69 request, trong đó 5 request dùng fallback. `outage` cũng thành công cả 69 request và dùng 83 lượt gọi provider. Amplification là 1,29 ở `errors` và 1,203 ở `outage`. Cả hai đạt ngưỡng R2. Tệp kết quả cuối ghi seed 25 và SHA-256 khớp policy đang dùng. Lượt `b-final-repeat` thuộc bản breaker trước khi sửa. [results/chaos.json](../results/chaos.json), [results/b-final-repeat/chaos.json](../results/b-final-repeat/chaos.json)
+
+**B2.** Em cho retry các mã 408, 500, 502, 503 và 504 vì một lượt gọi sau có thể thành công nếu lỗi tạm thời đã hết. `is_retryable()` nhận status từ kết quả `call_provider()`. Đó có thể là mã HTTP do provider trả hoặc mã do gateway gán, như 504 khi lời gọi gặp lỗi kết nối và 502 khi phản hồi không có token. Nếu key gateway sai, request bị trả `401 bad_api_key` ngay ở bước xác thực, trước khi vào breaker hoặc gọi provider. [Lời gọi provider](../vlab/gateway.py#L78), [xác thực ở gateway](../vlab/gateway.py#L118)
+
+Với lỗi 400 do request sai hoặc 401/403 do xác thực và quyền ở provider, gửi lại cùng request không giải quyết được lỗi. Retry làm người dùng chờ lâu hơn và tốn thêm lượt gọi. Gateway gọi `record(False)` sau mỗi lượt thất bại, nên retry các lỗi này còn có thể làm breaker mở sớm và ảnh hưởng các tenant dùng chung model. [Vòng retry của gateway](../vlab/gateway.py#L147)
+
+Em dùng full jitter `U(0, min(0,25 s, 0,05 s × 2^(n−1)))`, với `n` là số thứ tự lượt retry, đếm từ 1. Lượt đầu chờ ngẫu nhiên tối đa 50 ms và trần backoff là 250 ms. Khoảng chờ ngẫu nhiên giúp các lượt retry bớt dồn vào cùng một thời điểm. Nếu có `retry-after`, hàm dùng giá trị đó làm mức chờ tối thiểu. [Hàm backoff](policy.py#L40)
+
+**B3.** Em so hai lượt `ratelimit` dùng cùng breaker, fallback và `max_attempts` bằng 2. Khác biệt giữa hai lượt là cách xử lý 429.
+
+| Phương án | success | good | p95 TTFT | Request trả 429 | amplification | Nguồn |
+|---|---:|---:|---:|---:|---:|---|
+| Retry 429, chờ đúng `retry-after` | 90,12% | 81,48% | 1.156,7 ms | 8 | 1,407 | [results/b-step5-fallback/chaos.json](../results/b-step5-fallback/chaos.json) |
+| Không retry 429 | 85,19% | 85,19% | 229,5 ms | 12 | 1,074 | [results/b-step6-no-retry-429/chaos.json](../results/b-step6-no-retry-429/chaos.json) |
+
+Provider yêu cầu chờ ít nhất 1 giây khi trả 429. Riêng thời gian chờ đã vượt ngưỡng TTFT 800 ms. Trong hai lượt trên, retry 429 tăng tỉ lệ thành công thêm 4,93 điểm phần trăm. `good_rate` giảm từ 85,19% xuống 81,48%, p95 TTFT tăng từ 229,5 lên 1.156,7 ms và amplification tăng từ 1,074 lên 1,407. [Cách provider trả `retry-after`](../vlab/provider.py#L157), [bước 5](../results/b-step5-fallback/chaos.json), [bước 6](../results/b-step6-no-retry-429/chaos.json)
+
+Em bỏ retry 429 trên cùng model vì lượt thử này có `good_rate` cao hơn và ít lượt gọi provider hơn. `is_retryable()` chỉ nhận status, nên em áp dụng quyết định này cho cả mã 429. Gateway vẫn có thể thử `fallback-small` nếu breaker cho qua. Hai model dùng chung hạn mức input token theo key, nên fallback cũng có thể nhận 429. [Vòng gọi model của gateway](../vlab/gateway.py#L137), [bucket của provider](../vlab/provider.py#L157)
+
+Ở lượt cuối, p95 TTFT của `ratelimit` là 221,6 ms. Trong 12 request trả 429, 6 request gọi cả model chính và fallback. Sáu request còn lại gặp breaker của model chính đang mở nên chỉ gọi fallback. Tính cả 69 request thành công với một lượt gọi, tổng số lượt gọi provider là 87, tương ứng amplification 1,074. [results/chaos.json](../results/chaos.json), [log `ratelimit` lượt cuối](../results/chaos-ratelimit.requests.jsonl)
 
 ## Phần C: Công bằng giữa tenant và load shedding
 
@@ -91,4 +118,4 @@ Goodput và đầu gối sau khi chỉnh policy _(điền)_.
 
 ## Ghi chú dùng AI
 
-Em dùng AI để lập kế hoạch đo và hỗ trợ viết báo cáo. Ở phần A, AI hỗ trợ em viết đoạn tính p95 TTFT.
+Em dùng AI để lập kế hoạch đo và hỗ trợ viết báo cáo. Ở phần A, AI hỗ trợ em viết đoạn tính p95 TTFT. Ở phần B, AI hỗ trợ em sửa hai lỗi của breaker ở half-open.
