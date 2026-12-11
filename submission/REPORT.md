@@ -119,17 +119,30 @@ Em sẽ tính quota theo token đầu vào và đầu ra vì lượng tài nguy�
 
 ## Phần D: Capacity, đầu gối, Little's law
 
-**D1.** Với starter, em thấy điểm gãy nằm giữa bậc 12 và 16 req/s. Goodput đạt đỉnh 11,83 req/s ở bậc 12. Đến bậc 16, mọi request vẫn trả 200 nhưng p95 TTFT tăng từ 531,1 lên 1.479,1 ms, kéo goodput xuống 6,17 req/s. Harness cũng ghi nhận 16 req/s là bậc đầu dưới SLO. [results/before/ramp.csv](../results/before/ramp.csv), [results/before/ramp_meta.json](../results/before/ramp_meta.json)
+**D1.** Em so lượt ramp của starter với lượt dùng policy cuối. Ở mỗi bậc, harness phát tải open-loop trong 6 giây, chia mức tải đặt cho ba tenant. Goodput là số request trả 200 và có TTFT trong ngưỡng 800 ms chia cho 6 giây. [Cách chạy ramp](../lab.py#L239), [CSV starter](../results/before/ramp.csv), [CSV policy cuối](../results/ramp.csv)
 
 | Tải đưa vào (req/s) | 4 | 8 | 12 | 16 | 20 | 24 | 28 |
-|---|---|---|---|---|---|---|---|
+|---|---:|---:|---:|---:|---:|---:|---:|
 | Goodput starter (req/s) | 3,50 | 6,33 | 11,83 | 6,17 | 4,17 | 5,00 | 3,00 |
+| p95 TTFT starter (ms) | 157,2 | 239,0 | 531,1 | 1.479,1 | 2.291,3 | 4.056,6 | 6.383,2 |
+| `good_rate` starter | 1,0 | 1,0 | 1,0 | 0,3524 | 0,2155 | 0,2069 | 0,1017 |
+| Goodput policy cuối (req/s) | 3,50 | 6,33 | 11,67 | 15,17 | 15,17 | 15,00 | 15,33 |
+| p95 TTFT policy cuối (ms) | 156,8 | 234,2 | 465,8 | 521,8 | 550,1 | 566,2 | 567,7 |
+| `good_rate` policy cuối | 1,0 | 1,0 | 0,9859 | 0,8667 | 0,7845 | 0,6207 | 0,5198 |
 
-Goodput và đầu gối sau khi chỉnh policy _(điền)_.
+Ở starter, đầu gối nằm giữa bậc 12 và 16 req/s. Goodput đạt 11,83 req/s ở bậc 12 rồi giảm còn 6,17 ở bậc 16. Tại bậc 16, toàn bộ request vẫn trả 200 và p95 TTFT đã lên 1.479,1 ms. Tải vẫn đến trong khi request đang chờ slot, nên số request nhận được token đầu trong 800 ms giảm. [CSV starter](../results/before/ramp.csv), [metadata starter](../results/before/ramp_meta.json)
 
-**D2.** Kiểm Little's law: _(điền)_
+Với policy cuối, em thấy đầu gối quanh bậc 16 req/s. Từ đó đến bậc 28, goodput giữ trong khoảng 15,00–15,33 req/s. Ở bậc 28, goodput là 15,33 req/s, bằng 100% `max_goodput_rps` của lượt này và đạt ngưỡng 80% của R4. Có 92 trong 177 request trả 200 và cả 92 đều có TTFT trong ngưỡng, nên `good_rate` chỉ là 0,5198. CSV ghi tổng số phản hồi 200. Em dùng số đó để đếm request thất bại, còn nguyên nhân của từng phản hồi cần log có trường `reason`. [CSV policy cuối](../results/ramp.csv), [metadata policy cuối](../results/ramp_meta.json)
 
-**D3.** Số replica cho 60 req/s và giả định: _(điền)_
+Harness ghi `first_step_below_slo_rps` ở bậc đầu có `good_rate` dưới 0,99. Chỉ số này xét cả thành công lẫn TTFT trong ngưỡng. Với starter, bậc đầu dưới ngưỡng là 16 req/s. Với policy cuối, bậc đó là 12 req/s vì chỉ 70/71 request đạt cả hai điều kiện. Ở lượt chẩn đoán cùng policy, cả 71 request ở bậc 12 đều đạt và bậc đầu dưới ngưỡng là 16 req/s. [Metadata starter](../results/before/ramp_meta.json), [metadata policy cuối](../results/ramp_meta.json), [CSV lượt chẩn đoán](../results/d-diagnostic-current-policy/ramp.csv), [metadata lượt chẩn đoán](../results/d-diagnostic-current-policy/ramp_meta.json)
+
+**D2.** Em lấy 137 request HTTP 200 ở lượt baseline starter. Mỗi request gọi `main-large` một lần và sinh 32 token. Trung bình `total_ms` là 442,7 ms, gồm TTFT 138,6 ms và khoảng 304,1 ms từ token đầu đến khi request kết thúc. Provider giữ slot suốt lượt sinh token. Em lấy `W ≈ 0,4427 s` từ `total_ms`, với giả định baseline ít phải xếp hàng. Thời gian đo ở gateway còn gồm overhead và có thể gồm thời gian chờ slot. [Log baseline starter](../results/before/baseline.requests.jsonl), [cách provider giữ slot](../vlab/provider.py#L164)
+
+Theo `L = λ·W`, nếu dùng hết 6 slot thì thông lượng ổn định ước lượng là `6 / 0,4427 ≈ 13,6 req/s`. Goodput cực đại đo trong ramp là 15,33 req/s. Harness đợi các request hoàn thành, kể cả những request trả kết quả sau khi ngừng phát tải, rồi chia số request tốt cho 6 giây phát tải. Vì vậy em xem 15,33 req/s là kết quả của một bậc tải ngắn. CSV ramp không ghi thời gian xả hàng đợi hay số slot bận để đo phần chênh lệch. [Số slot của provider](../vlab/provider.py#L30), [cách harness đợi request](../lab.py#L111), [cách tính goodput](../lab.py#L239), [metadata ramp](../results/ramp_meta.json)
+
+**D3.** Em lấy mức tải đặt 8 req/s cho mỗi cặp gateway và provider. Đây là bậc cao nhất có `good_rate ≥ 0,99` trong cả hai lượt dùng policy cuối. Ở bậc này, mỗi lượt phát 38 request trong 6 giây và tất cả đều đạt ngưỡng. Bậc 12 chỉ đạt ở lượt chẩn đoán, nên em dùng mốc 8 để ước lượng ban đầu. [CSV policy cuối](../results/ramp.csv), [CSV lượt chẩn đoán](../results/d-diagnostic-current-policy/ramp.csv)
+
+Em giả định tải chia đều giữa các cặp, request có kích thước như lab (72 token đầu vào, 32 token đầu ra) và mỗi provider chạy `main-large` với 6 slot. Em giữ fallback để dự phòng. Ramp đo cả cặp, nên em ghép một gateway với một provider khi tính số lượng. Với tải 60 req/s, `ceil(60 / 8) = 8`, tức 8 replica gateway và 8 replica provider hoạt động. Nếu cần chịu mất một cặp, em bố trí 9 replica mỗi tầng để còn đủ 8 cặp sau sự cố. Đây là ước lượng từ các lượt ramp ngắn. Em sẽ kiểm lại bằng lượt tải dài hơn trước khi dùng cho production. [Log baseline starter](../results/before/baseline.requests.jsonl), [cấu hình provider](../vlab/provider.py#L30)
 
 ## Phần E: Cảnh báo, runbook, postmortem
 
@@ -174,4 +187,4 @@ Cảnh báo bắt được sự cố và lượt replay không tạo page nhiễ
 
 ## Ghi chú dùng AI
 
-Em dùng AI để lập kế hoạch đo và hỗ trợ viết báo cáo. Ở phần A, AI hỗ trợ em viết đoạn tính p95 TTFT. Ở phần B, AI hỗ trợ em sửa hai lỗi của breaker ở half-open. Ở phần C, AI hỗ trợ em cài token bucket và shedding. Ở phần E, AI hỗ trợ em viết phần E1–E3.
+Em dùng AI để lập kế hoạch đo và hỗ trợ viết báo cáo. Ở phần A, AI hỗ trợ em viết đoạn tính p95 TTFT. Ở phần B, AI hỗ trợ em sửa hai lỗi của breaker ở half-open. Ở phần C, AI hỗ trợ em cài token bucket và shedding. Ở phần D, AI hỗ trợ tính số replica. Ở phần E, AI hỗ trợ em viết phần E1–E3.
