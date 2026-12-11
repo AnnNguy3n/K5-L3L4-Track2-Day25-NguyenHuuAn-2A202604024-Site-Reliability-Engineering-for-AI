@@ -133,12 +133,45 @@ Goodput và đầu gối sau khi chỉnh policy _(điền)_.
 
 ## Phần E: Cảnh báo, runbook, postmortem
 
-**E1.** Ngưỡng và % budget mỗi rule: _(điền)_
+**E1.** Em tính burn rate bằng tỉ lệ request lỗi trong cửa sổ chia cho 1%, là phần lỗi cho phép theo SLO khả dụng 99%. Burn 1× là tốc độ dùng hết ngân sách sau 30 ngày nếu tải đều. Một luật chỉ kích hoạt khi burn của cả hai cửa sổ đều vượt ngưỡng. Cửa sổ dài giảm ảnh hưởng của các đợt lỗi ngắn. Cửa sổ ngắn cho biết lỗi gần đây còn ở mức cao hay đã giảm. Sau khi sự cố dừng, các request lỗi vẫn được tính cho đến khi trôi ra khỏi cửa sổ. [Cách harness tính burn rate](../lab.py#L305)
 
-**E2.** Runbook cảnh báo page nhanh: _(điền)_
+Với tải đều, em lấy burn rate tại ngưỡng nhân số phút của cửa sổ dài rồi chia cho 43.200 phút của 30 ngày. [Cấu hình cảnh báo](alerts.json)
 
-**E3.** Postmortem sự cố `fast_burn` (≤ 1 trang): _(điền)_
+| Luật | Mức báo | Cửa sổ dài / ngắn | Burn rate | Ngân sách tiêu tại ngưỡng |
+|---|---|---:|---:|---:|
+| `page-fast` | page | 60 / 5 phút | 14,4× | 14,4 × 60 / 43.200 = 2% |
+| `page-slow` | page | 360 / 30 phút | 6× | 6 × 360 / 43.200 = 5% |
+| `ticket-chronic` | ticket | 4.320 / 360 phút | 1× | 1 × 4.320 / 43.200 = 10% |
+
+Hai luật page báo người trực khi ngân sách bị tiêu nhanh. Em dùng ticket cho lỗi kéo dài khi cả hai cửa sổ vượt 1×. Các phần trăm trong bảng là phép quy đổi tại ngưỡng. Trong replay, `budget_consumed` được tính từ số lỗi vượt mức nền và ngân sách lỗi của tổng lưu lượng 30 ngày. [Cách replay tính ngân sách đã dùng](../lab.py#L351)
+
+Trong lượt seed 25, `fast_burn` page sau 34 phút và `slow_burn` page sau 273 phút. `chronic` chỉ mở ticket sau 2.200 phút. `blip` không tạo page hay ticket và `noise_pages` bằng 0. [results/alerts.json](../results/alerts.json)
+
+**E2.** Khi nhận `page-fast`, em xác nhận tỉ lệ request trả mã khác 200 trong cả cửa sổ 60 phút và 5 phút đều vượt 14,4%. Em xem p95 `ttft_ms` của request thành công, rồi nhóm log JSON theo `status`, `reason` và `tenant`. Em dùng `correlation_id` để đối chiếu request với span tương ứng. [Luật page-fast](alerts.json), [các trường log và span](../vlab/gateway.py#L174)
+
+Em xem nhóm lỗi chiếm nhiều nhất. `provider_429` là giới hạn từ provider, còn `tenant_rate_limit` là bucket của gateway đã hết token. Gateway trả `shed` khi `inflight ≥ 12`, hoặc khi p95 TTFT gần đây vượt 800 ms và `inflight ≥ 6`. `breaker_open` cho biết gateway đã bỏ qua một model. Trường này không chỉ ra breaker nào đã mở. [Xử lý request ở gateway](../vlab/gateway.py#L125), [điều kiện shedding](policy.py#L186)
+
+Em dùng `model` và `fallback` trên các phản hồi 200 để kiểm tra `fallback-small` còn phục vụ được hay không. `attempts` đếm tổng số lượt gọi provider. Hai lượt có thể gồm một lượt gọi model chính và một lượt gọi fallback. Với request lỗi, log chung để `model = null` và `fallback = false`, nên em xem số liệu theo model ở phía provider hoặc log từng lượt gọi nếu có. Trong lượt `outage` của phần B, toàn bộ request thành công qua fallback. [Vòng gọi model](../vlab/gateway.py#L137), [kết quả chaos](../results/chaos.json)
+
+Nếu lỗi tập trung ở model chính và fallback còn khỏe, em giữ breaker và fallback, rồi kiểm lại burn 5 phút sau khi giảm tải. Nếu cả hai model đều lỗi, em chuyển sang kênh hỗ trợ dự phòng nếu có. Với 429 từ provider hoặc lỗi tập trung ở một tenant, em nhờ chủ tenant giảm lưu lượng ở nguồn. `tenant_rate_per_s` là cấu hình chung, nên đổi tham số này sẽ tác động tới mọi tenant. Policy vẫn bỏ retry 429 trên cùng model. Nếu `shed` tăng, em ưu tiên giảm tải đưa vào gateway hoặc bổ sung công suất. [Cấu hình bucket](../vlab/gateway.py#L64), [policy retry](policy.py#L64)
+
+Em gọi người trực thứ hai ngay nếu cả hai model đều lỗi. Nếu burn 5 phút vẫn vượt ngưỡng sau 30 phút, em báo trưởng nhóm. Với lỗi đã khoanh vùng ở provider và kéo dài quá 15 phút, em mở ticket cho provider. Em chỉ đóng sự cố sau 30 phút liên tục có tỉ lệ lỗi ở mức nền và p95 TTFT không vượt 800 ms. Page có thể tắt sớm hơn khi một trong hai cửa sổ không còn vượt 14,4×. Khi đóng, em ghi lại mốc page, biện pháp đã thực hiện và phần ngân sách đã tiêu. [Điều kiện kích hoạt luật](../lab.py#L321)
+
+**E3.** Trong replay, `fast_burn` kéo dài 60 phút với tỉ lệ lỗi mô phỏng 25%. Sự cố tiêu 4,66% ngân sách lỗi 30 ngày. [results/alerts.json](../results/alerts.json)
+
+| Phút mô phỏng | Sự kiện |
+|---:|---|
+| 7.800 | Bắt đầu sự cố theo `start_min`. |
+| 7.834 | `page-fast` báo sau 34 phút theo `page_delay_min`. |
+| 7.860 | Kết thúc khoảng sự cố, tính từ `start_min + duration_min`. |
+
+Một giả thuyết là một số lượt gọi model chính trả 5xx. Em cần log từng lượt gọi để kiểm tra giả thuyết này. Replay chỉ ghi kết quả cảnh báo và số liệu tổng hợp, gồm thời điểm page. Thời điểm người trực bắt đầu xử lý không có trong replay.
+
+Cảnh báo bắt được sự cố và lượt replay không tạo page nhiễu. Khi page đến, hơn nửa thời lượng sự cố đã trôi qua. Em muốn thử giảm độ trễ phát hiện và ghi rõ hơn lỗi xảy ra ở lượt gọi nào.
+
+- SRE trực thử rút cửa sổ dài cho một luật page ở ngưỡng burn cao. Kiểm tra bằng `lab.py burn` xem page có đến sớm hơn, `blip` vẫn không page và `noise_pages` vẫn bằng 0.
+- Nhóm platform gateway bổ sung status và model cho từng lượt gọi provider để người trực phân biệt lỗi model chính với lỗi fallback.
 
 ## Ghi chú dùng AI
 
-Em dùng AI để lập kế hoạch đo và hỗ trợ viết báo cáo. Ở phần A, AI hỗ trợ em viết đoạn tính p95 TTFT. Ở phần B, AI hỗ trợ em sửa hai lỗi của breaker ở half-open. Ở phần C, AI hỗ trợ em cài token bucket và shedding.
+Em dùng AI để lập kế hoạch đo và hỗ trợ viết báo cáo. Ở phần A, AI hỗ trợ em viết đoạn tính p95 TTFT. Ở phần B, AI hỗ trợ em sửa hai lỗi của breaker ở half-open. Ở phần C, AI hỗ trợ em cài token bucket và shedding. Ở phần E, AI hỗ trợ em viết phần E1–E3.
