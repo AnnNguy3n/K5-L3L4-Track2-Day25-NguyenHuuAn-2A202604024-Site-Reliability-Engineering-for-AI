@@ -8,13 +8,39 @@ Máy đo dùng Apple M1 Max 10 lõi, chạy macOS 15.8.3 và Python 3.12.16.
 
 Trước khi chỉnh policy, em dùng `lab.py` với `--out results/before` để lưu bốn lượt `baseline`, `chaos`, `fairness` và `ramp` làm mốc so sánh. Các tệp tổng hợp đều ghi seed 25 và cùng mã SHA-256 của policy starter. Em giữ SLO đã cho, với TTFT p95 tối đa 800 ms và khả dụng 99% trong 30 ngày. [Cấu hình SLO](slo.json)
 
-**A1.** SLI đã chọn và lý do tách TTFT/TPOT: _(điền)_
+**A1.** Em đo khả dụng bằng tỉ lệ request trả HTTP 200 trên tổng số request. Với độ trễ, em đo TTFT từ lúc gateway nhận request đến khi có token đầu tiên, rồi tính p95 trên các request trả 200. Harness ghi `meets_slo: true` khi p95 TTFT ≤ 800 ms và `success_rate` ≥ 99%. [Cách harness kiểm SLO](../lab.py#L181)
 
-**A2.** Em lấy TTFT của 137 request trả HTTP 200 trong lượt starter, sắp xếp tăng dần và lấy giá trị ở chỉ số `int(0.95 * 137)`, đếm từ 0. Kết quả là 224,0 ms, khớp với p95 trong tệp tổng hợp. Cả 137 request đều thành công và p95 TPOT là 9,97 ms. [results/before/baseline.requests.jsonl](../results/before/baseline.requests.jsonl), [results/before/baseline.json](../results/before/baseline.json)
+Em tách TTFT và TPOT vì chúng đo hai đoạn khác nhau của câu trả lời. Hàng đợi hoặc retry có thể kéo dài thời gian chờ token đầu. Khi câu trả lời đã bắt đầu hiện, TPOT cho biết hệ thống mất trung bình bao lâu để sinh thêm một token. Nếu chỉ nhìn tổng thời gian, một câu trả lời dài có thể trông chậm dù token đầu đã đến sớm.
 
-Đối chiếu p95 TTFT của lượt chạy với policy cuối trong `results/baseline.json` _(điền)_.
+Ở lượt baseline hiện tại, p95 TTFT là 230,2 ms và p95 TPOT là 10,09 ms/token. Cả 137 request đều trả 200 và có TTFT trong ngưỡng, nên `success_rate` và `good_rate` đều bằng 1,0. `good_rate` là tỉ lệ request thỏa cả hai điều kiện này trên tổng số request. Lượt baseline phát tải ở mức 8 req/s trong 15 giây. Để đánh giá mục tiêu khả dụng 30 ngày, em cần tính trên toàn bộ request trong cửa sổ đó. [results/baseline.json](../results/baseline.json), [kịch bản baseline](../lab.py#L172)
 
-**A3.** Error budget 30 ngày (phút, số request lỗi ở 300 req/phút): _(điền)_
+**A2.** Em lọc các request HTTP 200 có `ttft_ms` từ log, sắp xếp TTFT tăng dần rồi lấy phần tử ở chỉ số `min(n - 1, int(0.95 * n))`, đếm từ 0. Đây là cách hàm `pct` của harness tính p95. [Hàm `pct`](../vlab/gateway.py#L41)
+
+```python
+import json
+
+with open("results/baseline.requests.jsonl", encoding="utf-8") as log:
+    requests = [json.loads(line) for line in log]
+
+ttft = sorted(
+    row["ttft_ms"] for row in requests
+    if row["status"] == 200 and row.get("ttft_ms") is not None
+)
+n = len(ttft)
+index = min(n - 1, int(0.95 * n))
+print(n, index, ttft[index])
+```
+
+| Lượt đo ngày 11/12/2026 (ICT) | Số mẫu | Chỉ số | p95 tự tính | p95 trong tệp tổng hợp |
+|---|---:|---:|---:|---|
+| Baseline hiện tại, 17:52:14 ([log request](../results/baseline.requests.jsonl)) | 137 | 130 | 230,2 ms | 230,2 ms, [results/baseline.json](../results/baseline.json) |
+| Mốc starter, 17:27:08 ([log request](../results/before/baseline.requests.jsonl)) | 137 | 130 | 224,0 ms | 224,0 ms, [results/before/baseline.json](../results/before/baseline.json) |
+
+Cả hai lượt dùng cùng policy starter và seed 25. Lịch phát tải theo seed giống nhau, còn thời gian xử lý thực tế có thể dao động giữa các lượt. Khi chạy `lab.py all` với policy cuối, em sẽ tính lại p95 từ log mới và cập nhật dòng baseline hiện tại.
+
+**A3.** Với mục tiêu khả dụng 99%, ngân sách lỗi là 1%. Trong 30 ngày có 30 × 24 × 60 = 43.200 phút. Quy ra thời gian, ngân sách tương đương 43.200 × 1% = 432 phút.
+
+Nếu tải đều ở mức 300 request/phút, tổng tải trong 30 ngày là 43.200 × 300 = 12.960.000 request. Ngân sách lỗi khi đó là 12.960.000 × 1% = 129.600 request lỗi. Khi tính theo request, một phút sự cố vào giờ cao điểm có thể tiêu nhiều ngân sách hơn một phút lúc ít khách.
 
 ## Phần B: Resilience dưới chaos
 
@@ -65,4 +91,4 @@ Goodput và đầu gối sau khi chỉnh policy _(điền)_.
 
 ## Ghi chú dùng AI
 
-Em dùng AI để lập kế hoạch đo ban đầu và hỗ trợ viết báo cáo.
+Em dùng AI để lập kế hoạch đo và hỗ trợ viết báo cáo. Ở phần A, AI hỗ trợ em viết đoạn tính p95 TTFT.
